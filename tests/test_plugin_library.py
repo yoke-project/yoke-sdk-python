@@ -855,6 +855,151 @@ capabilities:
         with open(path, "rb") as f:
             self.assertEqual(f.read(), b"second")
 
+    # std: yoke-sdk-python:the-plugin-library.23
+    async def test_a_family_is_declared_and_the_library_says_it_offers_families(self):
+        manifest = cameras().manifest()
+        self.assertIn(
+            "  - id: camera.video\n    max_frame: 4194304\n    family: true\n    instances: 2\n"
+            "    label: image/jpeg\n    stops_unwatched: true\n",
+            manifest,
+        )
+        self.assertIn("  - id: camera.audio\n    family: true\ncapabilities:", manifest)
+        plain = station().manifest()
+        for key in ("family", "instances", "label", "stops_unwatched"):
+            self.assertNotIn(key, plain, f"a stream that is no family says {key}")
+        await self.bench(cameras_granted())
+        await self.start(cameras())
+        self.assertTrue(
+            self.channel.registrations[0].families,
+            "the registration does not say the library offers families",
+        )
+
+    # std: yoke-sdk-python:the-plugin-library.24
+    async def test_an_offer_is_checked_in_the_cores_order_and_sent(self):
+        await self.bench(cameras_granted())
+        unit = await self.start(cameras())
+        await self.opened()
+        first = await unit.offer("camera.video", "usb-1-2")
+        self.assertEqual(
+            first,
+            plugin.Offered(
+                "camera.video.usb-1-2", "camera.video", "usb-1-2", 4 << 20, "image/jpeg"
+            ),
+        )
+        for family, key, kw, code in (
+            ("camera.still", "usb-1", {}, "scope.undeclared"),
+            ("camera.audio", "mic-1", {}, "scope.withheld"),
+            ("camera.video", "USB_1", {}, "stream.member.key"),
+            ("camera.video", "usb-1-2", {}, "stream.member.offered"),
+            (
+                "camera.video",
+                "usb-2",
+                {"max_frame": (4 << 20) + 1},
+                "stream.member.max_frame",
+            ),
+            ("camera.video", "usb-2", {"label": "image\tjpeg"}, "stream.member.label"),
+        ):
+            with self.assertRaises(
+                base.Refusal, msg=f"offering {family}.{key}"
+            ) as refused:
+                await unit.offer(family, key, **kw)
+            self.assertEqual(refused.exception.code, code, f"offering {family}.{key}")
+        second = await unit.offer(
+            "camera.video", "usb-2", max_frame=1 << 20, label="video/h264"
+        )
+        self.assertEqual((second.max_frame, second.label), (1 << 20, "video/h264"))
+        with self.assertRaises(base.Refusal) as refused:
+            await unit.offer("camera.video", "usb-3")
+        self.assertEqual(refused.exception.code, "stream.family.full")
+
+        def offers():
+            return [
+                e.session.stream_offer
+                for _, e in self.channel.received
+                if payload(e) == "session"
+                and e.session.WhichOneof("kind") == "stream_offer"
+            ]
+
+        deadline = time.monotonic() + 2
+        while len(offers()) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        sent = offers()
+        self.assertEqual(
+            [(o.key, o.max_frame, o.label) for o in sent],
+            [("usb-1-2", 0, ""), ("usb-2", 1 << 20, "video/h264")],
+        )
+        self.assertEqual(
+            [o.stream for o in unit.offers()],
+            ["camera.video.usb-1-2", "camera.video.usb-2"],
+        )
+
+    # std: yoke-sdk-python:the-plugin-library.25
+    async def test_a_withdrawal_is_sent_and_ends_the_member(self):
+        Activate = families_pb2.Control.Activate
+        await self.bench(cameras_granted())
+        self.listening()
+        unit = await self.start(cameras())
+        await self.opened()
+        await unit.offer("camera.video", "usb-1")
+        await self.activate(
+            "c-1", "camera.video.usb-1", Activate.TRANSPORT_ORDERED, self.ordered
+        )
+        await self.acked("c-1")
+        await unit.emit("camera.video.usb-1", b"frame")
+        await unit.withdraw("camera.video", "usb-1")
+        await self.received(
+            lambda e: payload(e) == "session"
+            and e.session.WhichOneof("kind") == "stream_withdraw"
+            and (e.session.stream_withdraw.family, e.session.stream_withdraw.key)
+            == ("camera.video", "usb-1")
+        )
+        with self.assertRaises(base.Refusal) as refused:
+            await unit.emit("camera.video.usb-1", b"late")
+        self.assertEqual(refused.exception.code, "stream.inactive")
+        with self.assertRaises(base.Refusal) as refused:
+            await unit.withdraw("camera.video", "usb-1")
+        self.assertEqual(refused.exception.code, "stream.member.unknown")
+        self.assertEqual(unit.offers(), [])
+        await unit.offer("camera.video", "usb-1")
+
+
+def cameras():
+    """A Plugin with a family of two members, labelled, that stops unwatched, and a family it is not
+    granted."""
+    return plugin.Declaration(
+        id="com.yoke.station.acquire",
+        streams=[
+            plugin.Stream(
+                "camera.video",
+                family=True,
+                instances=2,
+                max_frame=4 << 20,
+                label="image/jpeg",
+                stops_unwatched=True,
+            ),
+            plugin.Stream("camera.audio", family=True),
+        ],
+        capabilities=[
+            plugin.Capability(
+                "stream.video.publish", plugin.Object(stream="camera.video")
+            ),
+            plugin.Capability(
+                "stream.audio.publish", plugin.Object(stream="camera.audio")
+            ),
+        ],
+    )
+
+
+def cameras_granted():
+    """An acceptance granting ``camera.video`` alone."""
+    a = accepted()
+    a.granted.CopyFrom(
+        register_pb2.Surface(
+            capabilities=["stream.video.publish"], streams=["camera.video"]
+        )
+    )
+    return a
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,6 +57,18 @@ def declaration(getenv=os.environ.get):
     if "rewrites" in features:
         d.needs.append("secret:token")
         d.rewrites = ["token"]
+    # With `families`, a family of two members that stops when nobody receives it.
+    if "families" in features:
+        d.streams.append(
+            plugin.Stream(
+                "conformance.fam", family=True, instances=2, stops_unwatched=True
+            )
+        )
+        d.capabilities.append(
+            plugin.Capability(
+                "stream.fam.publish", plugin.Object(stream="conformance.fam")
+            )
+        )
     return d
 
 
@@ -123,6 +135,8 @@ class _Harness:
             "answer",
             "fail",
             "rewrite",
+            "offer",
+            "withdraw",
         }
         if self.unit is None:
             return (
@@ -168,6 +182,17 @@ class _Harness:
                 await self.unit.fail(
                     args.get("about", ""), args.get("code", ""), args.get("message", "")
                 )
+            elif verb == "offer":
+                # A member of a family, with the largest frame and the label the suite names, if it
+                # names them.
+                await self.unit.offer(
+                    args.get("family", ""),
+                    args.get("key", ""),
+                    max_frame=int(args.get("max_frame", 0)),
+                    label=args.get("label", ""),
+                )
+            elif verb == "withdraw":
+                await self.unit.withdraw(args.get("family", ""), args.get("key", ""))
             elif verb == "rewrite":
                 # The secret the suite placed, at the path the Core resolved for it.
                 path = self.getenv("CONFORMANCE_SECRET") or ""

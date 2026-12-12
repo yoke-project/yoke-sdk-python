@@ -381,6 +381,46 @@ class TheHarness(unittest.IsolatedAsyncioTestCase):
         with open(secret, "rb") as f:
             self.assertEqual(f.read(), b"second")
 
+    # std: yoke-sdk-python:the-harness.13
+    async def test_a_family_is_declared_where_the_suite_names_it_and_offered_and_withdrawn(
+        self,
+    ):
+        plain = harness.declaration({"CONFORMANCE_FEATURES": "max_frame,rewrites"}.get)
+        self.assertNotIn("family", plain.manifest())
+        named = harness.declaration({"CONFORMANCE_FEATURES": "max_frame,families"}.get)
+        families = [s for s in named.streams if s.family]
+        self.assertEqual(len(families), 1)
+        family = families[0]
+        self.assertTrue(family.instances == 2 and family.stops_unwatched)
+        self.assertIn(family.id, [c.governs.stream for c in named.capabilities])
+
+        def granting(request):
+            a = restricted(request)
+            a.outcome = register_pb2.RegisterResponse.OUTCOME_ACCEPTED
+            a.granted.CopyFrom(request.declared)
+            a.withheld.CopyFrom(register_pb2.Surface())
+            return a
+
+        await self.started(
+            answer=granting, extra_env={"CONFORMANCE_FEATURES": "max_frame,families"}
+        )
+        await self.directive("start")
+        for verb, args, refusal in (
+            ("offer", {"family": family.id, "key": "one", "label": "text/plain"}, None),
+            (
+                "offer",
+                {"family": family.id, "key": "two", "max_frame": 2 << 20},
+                "stream.member.max_frame",
+            ),
+            ("offer", {"family": family.id, "key": "one"}, "stream.member.offered"),
+            ("withdraw", {"family": family.id, "key": "one"}, None),
+            ("withdraw", {"family": family.id, "key": "one"}, "stream.member.unknown"),
+        ):
+            _, result = await self.directive(verb, args)
+            self.assertEqual(
+                result.get("refusal"), refusal, f"{verb} {args} answered {result}"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,37 @@ class Stream:
     tolerates_reorder: bool = False
     max_frame: int = 0
     """The largest payload the stream emits, in bytes; zero is the Core's default, 1 MiB."""
+    family: bool = False
+    """Makes the stream a kind rather than a stream: its members, ``<id>.<key>``, are offered while the
+    unit runs, with :meth:`Unit.offer`, and each is started and emitted on as any stream."""
+    instances: int = 0
+    """How many members a family may have offered at once; zero is the Core's default, 8."""
+    label: str = ""
+    """What the data is, as a media type: printable ASCII, at most 64 bytes. The Core carries it to
+    clients and never reads it."""
+    stops_unwatched: bool = False
+    """Has the Core stop the stream, or a family's member, when it flows with nobody receiving it."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Offered:
+    """A member of a family the unit offered: ``stream`` is ``<family>.<key>``, the name it is started
+    and emitted on by."""
+
+    stream: str
+    family: str
+    key: str
+    max_frame: int
+    label: str
+
+
+_KEY_WIDTH = 16
+_LABEL_CEILING = 64
+_KEY = re.compile(r"[a-z0-9-]{1,%d}" % _KEY_WIDTH)
+
+
+def _label_ok(label):
+    return len(label) <= _LABEL_CEILING and all(0x20 <= ord(c) <= 0x7E for c in label)
 
 
 @dataclasses.dataclass
@@ -136,6 +167,14 @@ class Declaration:
                     lines.append("    tolerates_reorder: true")
                 if s.max_frame:
                     lines.append(f"    max_frame: {s.max_frame}")
+                if s.family:
+                    lines.append("    family: true")
+                if s.instances:
+                    lines.append(f"    instances: {s.instances}")
+                if s.label:
+                    lines.append(f"    label: {_scalar(s.label)}")
+                if s.stops_unwatched:
+                    lines.append("    stops_unwatched: true")
         for key, ids in (
             ("commands", self.commands),
             ("queries", self.queries),
@@ -327,6 +366,9 @@ class Unit:
         self._active = {}
         # The author's last health report, which every beat repeats; none until one.
         self._health = None
+        # The declaration's families, by identifier, and the members offered and not withdrawn.
+        self._families = {}
+        self._offered = {}
         self._tasks = []
 
     def _send(self, family, message, to=None):
@@ -542,6 +584,82 @@ class Unit:
         self._health = families_pb2.Health(grade=grade, line=line)
         self._send("health", families_pb2.Health(grade=grade, line=line))
 
+    async def offer(self, family, key, max_frame=0, label=""):
+        """Makes a member of one of the unit's families: ``<family>.<key>``, which a client may then
+        start, and which is emitted on as any stream once the Core activates it. It is checked here as
+        the Core checks it, in the same order, and refused with the Core's code; the Core checks it
+        again. ``max_frame`` and ``label`` narrow the family's for this member; zero values keep it.
+        """
+        member = f"{family}.{key}"
+        f = self._families.get(family)
+        if f is None:
+            raise Refusal("scope.undeclared", f"the Plugin declares no family {family}")
+        if family not in self.admission.granted.streams:
+            raise Refusal(
+                "scope.withheld", f"the family {family} is declared and not granted"
+            )
+        if not _KEY.fullmatch(key):
+            raise Refusal(
+                "stream.member.key",
+                f"the key {key!r} is not [a-z0-9-], 1 to {_KEY_WIDTH} bytes",
+            )
+        if member in self._offered:
+            raise Refusal(
+                "stream.member.offered", f"the member {member} is already offered"
+            )
+        instances = f.instances or 8
+        if sum(1 for o in self._offered.values() if o.family == family) >= instances:
+            raise Refusal(
+                "stream.family.full",
+                f"the family {family} already has its {instances} members",
+            )
+        largest = f.max_frame or 1 << 20
+        if max_frame < 0 or max_frame > largest:
+            raise Refusal(
+                "stream.member.max_frame",
+                f"the member's largest frame, {max_frame} bytes, is above the family's {largest}",
+            )
+        if not _label_ok(label):
+            raise Refusal(
+                "stream.member.label",
+                f"the label {label!r} is not printable ASCII of at most {_LABEL_CEILING} bytes",
+            )
+        offered = Offered(member, family, key, max_frame or largest, label or f.label)
+        self._send(
+            "session",
+            families_pb2.SessionMessage(
+                stream_offer=families_pb2.SessionMessage.StreamOffer(
+                    family=family, key=key, max_frame=max_frame, label=label
+                )
+            ),
+        )
+        self._offered[member] = offered
+        return offered
+
+    async def withdraw(self, family, key):
+        """Ends a member the unit offered: the name no longer exists, whatever flowed on it stops, and an
+        emission on it is refused as on any stream not active."""
+        member = f"{family}.{key}"
+        flow = self._active.pop(member, None)
+        if flow is not None:
+            flow.close()
+        if self._offered.pop(member, None) is None:
+            raise Refusal(
+                "stream.member.unknown", f"the member {member} is not offered"
+            )
+        self._send(
+            "session",
+            families_pb2.SessionMessage(
+                stream_withdraw=families_pb2.SessionMessage.StreamWithdraw(
+                    family=family, key=key
+                )
+            ),
+        )
+
+    def offers(self):
+        """The members the unit has offered and not withdrawn, in the order of their names."""
+        return [self._offered[m] for m in sorted(self._offered)]
+
     async def emit(self, stream, payload):
         """Sends data on a stream, on the transport its activation named: one data envelope per packet
         on the ordered transport, one frame per datagram on the framed one, numbered from 1 within the
@@ -691,6 +809,8 @@ async def start(declaration, getenv=os.environ.get):
                 language="python",
                 sdk_line=SDK_LINE,
                 declared=declaration._surface(),
+                # This library offers a family's members, so a Manifest may declare a family.
+                families=True,
                 # This library writes the shared ring, so a stream of it that tolerates loss may be
                 # carried there.
                 transports=[
@@ -733,6 +853,7 @@ async def start(declaration, getenv=os.environ.get):
         server,
         channel,
     )
+    unit._families = {s.id: s for s in declaration.streams if s.family}
     # The first envelope is the OPEN, carrying the identity admission issued.
     unit._send(
         "session", families_pb2.SessionMessage(open=families_pb2.SessionMessage.Open())
