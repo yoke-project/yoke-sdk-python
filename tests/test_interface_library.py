@@ -738,6 +738,46 @@ class TheInterfaceLibrary(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ops.count("stream_unsubscribe"), 2)
         await attached.close()
 
+    # std: yoke-sdk-python:the-interface-library.13
+    async def test_a_member_of_a_family_is_seen_with_its_label_and_started_by_its_name(
+        self,
+    ):
+        member = records_pb2.OfferedStream(
+            stream="camera.video.usb-1-2", family="camera.video", label="image/jpeg"
+        )
+        record = unit_record("acquire")
+        record.unit.observed.offered.append(member)
+        asked = []
+
+        async def script(inbox, out):
+            out.put_nowait(opening(records=[record]))
+            while True:
+                f = await inbox.get()
+                r = request_of(f)
+                if r is None or r.WhichOneof("operation") != "stream_start":
+                    continue
+                asked.append(r.stream_start.stream)
+                out.put_nowait(
+                    answer(
+                        f.call,
+                        stream_start=operations_pb2.Acknowledged(
+                            outcome=operations_pb2.Acknowledged.OUTCOME_DONE
+                        ),
+                    )
+                )
+
+        attached = await within(Attachment.attach(await serve(self, Core(script))))
+        offered = [
+            o
+            for r in attached.picture.records
+            if r.WhichOneof("subject") == "unit"
+            for o in r.unit.observed.offered
+        ]
+        self.assertEqual(offered, [member])
+        await within(attached.start_stream("acquire", member.stream))
+        self.assertEqual(asked, [member.stream])
+        await attached.close()
+
 
 if __name__ == "__main__":
     unittest.main()
